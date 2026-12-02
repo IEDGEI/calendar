@@ -23,6 +23,8 @@ const AppState = {
     realtimePauseTimer: null,
     realtimeSequence: 0,
     realtimeRefreshTimer: null,
+    dataRevision: 0,
+    refreshSequence: 0,
     pendingDates: new Set()
 };
 
@@ -276,18 +278,34 @@ function closeModal(id) {
 
 async function fetchAndRenderAll(options = {}) {
     if (!AppState.user.roomCode) return false;
+    const roomCode = AppState.user.roomCode;
+    const sequence = ++AppState.refreshSequence;
+    const revision = AppState.dataRevision;
     try {
         const [room, schedules, participants] = await Promise.all([
-            Database.getRoom(AppState.user.roomCode),
-            Database.getSchedules(AppState.user.roomCode),
-            Database.getParticipants(AppState.user.roomCode)
+            Database.getRoom(roomCode),
+            Database.getSchedules(roomCode),
+            Database.getParticipants(roomCode)
         ]);
+        if (roomCode !== AppState.user.roomCode || AppState.currentView !== 'calendar') return false;
+        if (sequence !== AppState.refreshSequence) return true;
+        // A slow snapshot must never replace a newer event or optimistic selection.
+        if (revision !== AppState.dataRevision) {
+            scheduleCoalescedRefresh();
+            return true;
+        }
         AppState.room = room;
-        AppState.loadedSchedules = schedules;
+        AppState.loadedSchedules = [
+            ...schedules.filter((schedule) => !AppState.pendingDates.has(schedule.impossible_date) ||
+                schedule.user_id !== AppState.authUserId),
+            ...AppState.loadedSchedules.filter((schedule) => AppState.pendingDates.has(schedule.impossible_date) &&
+                schedule.user_id === AppState.authUserId)
+        ];
         AppState.loadedParticipants = participants;
         renderAll();
         return true;
     } catch (error) {
+        if (roomCode !== AppState.user.roomCode || sequence !== AppState.refreshSequence) return false;
         console.error('방 데이터 조회 실패:', error);
         if (!options.silent) {
             showToast(getErrorMessage(error, '일정을 불러오지 못했습니다.'), 'error');
@@ -297,6 +315,7 @@ async function fetchAndRenderAll(options = {}) {
 }
 
 function upsertSchedule(row) {
+    AppState.dataRevision += 1;
     AppState.loadedSchedules = AppState.loadedSchedules.filter((schedule) =>
         schedule.id !== row.id &&
         !(
@@ -321,6 +340,7 @@ function handleScheduleChange(payload) {
         ? payload.new
         : payload.old;
     if (!row) return;
+    AppState.dataRevision += 1;
     if (payload.eventType === 'DELETE' || row.is_impossible === false) {
         AppState.loadedSchedules = AppState.loadedSchedules.filter((schedule) =>
             schedule.id !== row.id
@@ -338,6 +358,7 @@ function handleParticipantChange(payload) {
         ? payload.new
         : payload.old;
     if (!row) return;
+    AppState.dataRevision += 1;
     if (row.user_id === AppState.authUserId && payload.eventType === 'DELETE') {
         showToast('방에서 나갔습니다.', 'logout');
         resetToLanding();
@@ -356,9 +377,13 @@ function handleParticipantChange(payload) {
 }
 
 function scheduleCoalescedRefresh() {
+    const roomCode = AppState.user.roomCode;
     window.clearTimeout(AppState.realtimeRefreshTimer);
     AppState.realtimeRefreshTimer = window.setTimeout(() => {
-        fetchAndRenderAll({ silent: true });
+        AppState.realtimeRefreshTimer = null;
+        if (roomCode === AppState.user.roomCode && AppState.currentView === 'calendar' && !document.hidden) {
+            fetchAndRenderAll({ silent: true });
+        }
     }, 350);
 }
 
@@ -369,6 +394,9 @@ function clearRealtimePauseTimer() {
 
 async function stopRealtime(status = 'CLOSED') {
     clearRealtimePauseTimer();
+    window.clearTimeout(AppState.realtimeRefreshTimer);
+    AppState.realtimeRefreshTimer = null;
+    AppState.refreshSequence += 1;
     AppState.realtimeSequence += 1;
     const channel = AppState.realtimeChannel;
     AppState.realtimeChannel = null;
@@ -389,26 +417,30 @@ async function subscribeToRoom() {
     if (previousChannel) await supabaseClient.removeChannel(previousChannel);
     if (sequence !== AppState.realtimeSequence || document.hidden) return;
 
-    const channel = supabaseClient
-        .channel(`shared-calendar-${roomCode}`)
+    const channel = supabaseClient.channel(`shared-calendar-${roomCode}`);
+    const isCurrentChannel = () => AppState.realtimeChannel === channel &&
+        sequence === AppState.realtimeSequence && roomCode === AppState.user.roomCode;
+    channel
         .on('postgres_changes', {
             event: '*',
             schema: 'public',
             table: 'schedules',
             filter: `room_code=eq.${roomCode}`
-        }, handleScheduleChange)
+        }, (payload) => { if (isCurrentChannel()) handleScheduleChange(payload); })
         .on('postgres_changes', {
             event: '*',
             schema: 'public',
             table: 'participants',
             filter: `room_code=eq.${roomCode}`
-        }, handleParticipantChange)
+        }, (payload) => { if (isCurrentChannel()) handleParticipantChange(payload); })
         .on('postgres_changes', {
             event: '*',
             schema: 'public',
             table: 'rooms',
             filter: `room_code=eq.${roomCode}`
         }, (payload) => {
+            if (!isCurrentChannel()) return;
+            AppState.dataRevision += 1;
             if (payload.eventType === 'DELETE') {
                 showToast('이 방이 삭제되었습니다.', 'delete');
                 resetToLanding();
@@ -419,14 +451,22 @@ async function subscribeToRoom() {
                 renderRoomHeader();
                 renderCalendar();
                 renderFinalizedDate();
+                renderBestDates();
             } else {
                 scheduleCoalescedRefresh();
             }
-        })
-        .subscribe((status) => {
-            if (AppState.realtimeChannel === channel) setRealtimeStatus(status);
         });
     AppState.realtimeChannel = channel;
+    channel.subscribe((status, error) => {
+        if (!isCurrentChannel()) return;
+        setRealtimeStatus(status);
+        if (status === 'SUBSCRIBED') {
+            // Subscription/reconnection does not replay changes missed during the gap.
+            fetchAndRenderAll({ silent: true });
+        } else if (error) {
+            console.error('실시간 구독 오류:', error);
+        }
+    });
 }
 
 function scheduleRealtimePause() {
@@ -547,6 +587,7 @@ function openDateDetail(dateString) {
 async function toggleDate(dateString) {
     if (AppState.pendingDates.has(dateString)) return;
     AppState.pendingDates.add(dateString);
+    AppState.dataRevision += 1;
     const existing = AppState.loadedSchedules.find((schedule) =>
         schedule.user_id === AppState.authUserId &&
         schedule.impossible_date === dateString
@@ -585,6 +626,7 @@ async function toggleDate(dateString) {
     } catch (error) {
         console.error('일정 변경 실패:', error);
         showToast(getErrorMessage(error, '일정 변경에 실패했습니다.'), 'error');
+        AppState.pendingDates.delete(dateString);
         await fetchAndRenderAll({ silent: true });
     } finally {
         AppState.pendingDates.delete(dateString);
