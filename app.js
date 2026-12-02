@@ -140,13 +140,16 @@ const Database = {
         if (error) throw error;
     },
 
-    async saveRoomSettings(roomCode, finalizedDate, startDate, endDate) {
-        const { error } = await supabaseClient.rpc('set_calendar_settings', {
+    async saveRoomSettings(roomCode, finalizedDate, startDate, endDate, roomName = null) {
+        const settings = {
             p_room_code: roomCode,
             p_finalized_date: finalizedDate || null,
             p_schedule_start_date: startDate || null,
             p_schedule_end_date: endDate || null
-        });
+        };
+        // Leave untouched titles alone, including another participant's recent rename.
+        if (roomName !== null) settings.p_room_name = roomName;
+        const { error } = await supabaseClient.rpc('set_calendar_settings', settings);
         if (error) throw error;
     },
 
@@ -933,6 +936,9 @@ function renderFinalizedDate() {
 }
 
 function openRoomSettings() {
+    const nameInput = document.getElementById('input-settings-room-name');
+    nameInput.value = AppState.room.room_name;
+    nameInput.dataset.originalName = AppState.room.room_name;
     document.getElementById('input-settings-final-date').value =
         AppState.room.finalized_date || '';
     document.getElementById('input-settings-start-date').value =
@@ -1147,7 +1153,23 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
     document.getElementById('btn-room-settings').addEventListener('click', openRoomSettings);
+    document.getElementById('input-settings-room-name').addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && !event.isComposing) {
+            event.preventDefault();
+            document.getElementById('btn-save-room-settings').click();
+        }
+    });
     document.getElementById('btn-save-room-settings').addEventListener('click', async () => {
+        const button = document.getElementById('btn-save-room-settings');
+        if (button.disabled) return;
+        const nameInput = document.getElementById('input-settings-room-name');
+        const roomName = nameInput.value.trim();
+        if (!roomName || [...roomName].length > 80) {
+            showToast('방 제목은 1~80자로 입력해 주세요.', 'warning');
+            nameInput.focus();
+            return;
+        }
+        const renamedTitle = roomName !== (nameInput.dataset.originalName || '').trim() ? roomName : null;
         const finalizedDate = document.getElementById('input-settings-final-date').value;
         const finalizedChanged = finalizedDate !== (AppState.room.finalized_date || '');
         const startDate = document.getElementById('input-settings-start-date').value;
@@ -1162,12 +1184,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             (finalizedDate < startDate || finalizedDate > endDate)) {
             return showToast('최종 약속일은 조율 범위 안에 있어야 합니다.', 'warning');
         }
+        setButtonLoading(button, true, '저장 중');
         try {
             await Database.saveRoomSettings(
                 AppState.user.roomCode,
                 finalizedDate,
                 startDate,
-                endDate
+                endDate,
+                renamedTitle
             );
             const targetDate = finalizedChanged && finalizedDate ? finalizedDate : startDate;
             if (targetDate) moveCalendarToDate(targetDate);
@@ -1180,9 +1204,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (finalizedChanged && finalizedDate && AppState.room.finalized_date === finalizedDate) {
                 animateFinalizedDate();
             }
-            showToast('일정 설정을 저장했습니다.', 'event_available');
+            showToast('방 설정을 저장했습니다.', 'event_available');
         } catch (error) {
-            showToast(getErrorMessage(error, '일정 설정에 실패했습니다.'), 'error');
+            const missingRenameFunction = renamedTitle !== null && error.code === 'PGRST202';
+            showToast(missingRenameFunction
+                ? '방 제목 변경 기능의 서버 설정이 필요합니다. 관리자에게 알려주세요.'
+                : getErrorMessage(error, '방 설정에 실패했습니다.'), 'error');
+        } finally {
+            setButtonLoading(button, false);
         }
     });
     document.getElementById('btn-leave-room').addEventListener('click', async () => {

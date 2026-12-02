@@ -1,4 +1,4 @@
-const CACHE_NAME = 'shared-calendar-v12';
+const CACHE_NAME = 'shared-calendar-v13';
 const APP_SHELL = [
     './',
     './index.html',
